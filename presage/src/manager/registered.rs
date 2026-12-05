@@ -216,22 +216,53 @@ impl ContactProfileWorkerQueue {
         contact_updates: ContactUpdateCoordinator,
         sender_uuid: Uuid,
     ) {
+        self.spawn(
+            sender_uuid,
+            run_contact_profile_worker(store, identified_websocket, contact_updates, sender_uuid),
+        );
+    }
+
+    /// Runs `worker` for `sender_uuid`, unless that sender already has one.
+    ///
+    /// Spawned rather than polled in place: the receive loop polls `workers` only between
+    /// envelopes. A worker parked there while it holds the store's single connection, or is
+    /// first in line for it, starves the envelope being opened.
+    fn spawn(
+        &mut self,
+        sender_uuid: Uuid,
+        worker: impl std::future::Future<Output = ()> + 'static,
+    ) {
         if self.active.insert(sender_uuid) {
-            self.workers.push(
-                run_contact_profile_worker(
-                    store,
-                    identified_websocket,
-                    contact_updates,
-                    sender_uuid,
-                )
-                .map(move |_| sender_uuid)
-                .boxed_local(),
-            );
+            let worker = AbortOnDrop(tokio::task::spawn_local(worker));
+            self.workers
+                .push(worker.map(move |_| sender_uuid).boxed_local());
         }
     }
 
     fn complete(&mut self, sender_uuid: Uuid) {
         self.active.remove(&sender_uuid);
+    }
+}
+
+/// A spawned task that is aborted when its handle is dropped, so that workers do not outlive
+/// the message stream that started them.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl std::future::Future for AbortOnDrop {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        // A panicked or aborted worker counts as finished.
+        std::pin::Pin::new(&mut self.0).poll(cx).map(|_| ())
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -3965,6 +3996,43 @@ mod tests {
 
         drop(workers);
         assert!(ContactProfileWorkerQueue::default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_workers_progress_while_the_queue_is_not_polled() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut workers = ContactProfileWorkerQueue::default();
+                let uuid = Uuid::from_u128(1);
+                let (done_tx, done_rx) = futures::channel::oneshot::channel();
+                workers.spawn(uuid, async move {
+                    tokio::task::yield_now().await;
+                    let _ = done_tx.send(());
+                });
+
+                // The receive loop leaves `workers` unpolled while it opens an envelope.
+                done_rx.await.expect("worker ran to completion");
+                assert_eq!(workers.workers.next().await, Some(uuid));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_profile_worker_queue_aborts_its_workers() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut workers = ContactProfileWorkerQueue::default();
+                let (held_tx, held_rx) = futures::channel::oneshot::channel::<()>();
+                workers.spawn(Uuid::from_u128(1), async move {
+                    let _held = held_tx;
+                    future::pending::<()>().await
+                });
+                tokio::task::yield_now().await;
+
+                drop(workers);
+                assert!(held_rx.await.is_err());
+            })
+            .await;
     }
 
     #[tokio::test]
