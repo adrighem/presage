@@ -15,6 +15,7 @@ use presage::{
     model::{
         contacts::Contact,
         groups::{AccessControl, Group, Member, PendingMember, RequestingMember},
+        stories::Story,
     },
     proto::{self, Verified, verified},
     store::{StickerPack, StickerPackManifest},
@@ -55,12 +56,8 @@ impl TryInto<Contact> for SqlContact {
             verified: Verified {
                 destination_aci_binary: self
                     .destination_aci
-                    .map(Aci::from)
-                    .map(|aci| aci.service_id_binary()),
-                destination_aci: self
-                    .destination_aci
-                    .map(Aci::from)
-                    .map(|aci| aci.service_id_string()),
+                    .map(|uuid| Aci::from(uuid).service_id_binary()),
+                destination_aci: self.destination_aci.map(|uuid| uuid.to_string()),
                 identity_key: self.identity_key,
                 state: self.is_verified.map(|v| {
                     match v {
@@ -268,5 +265,33 @@ impl From<SqlStickerPack> for StickerPack {
         }: SqlStickerPack,
     ) -> Self {
         StickerPack { id, key, manifest }
+    }
+}
+
+pub(crate) struct SqlStory {
+    pub(crate) sender_uuid: Uuid,
+    pub(crate) ts: i64,
+    pub(crate) story_message: Vec<u8>,
+    pub(crate) viewed: bool,
+}
+
+impl TryFrom<SqlStory> for Story {
+    type Error = SqliteStoreError;
+
+    fn try_from(
+        SqlStory {
+            sender_uuid,
+            ts,
+            story_message,
+            viewed,
+        }: SqlStory,
+    ) -> Result<Self, Self::Error> {
+        Ok(Story {
+            sender: sender_uuid.into(),
+            timestamp: ts.try_into().map_err(|_| SqliteStoreError::InvalidFormat)?,
+            message: prost::Message::decode(&*story_message)
+                .map_err(|_| SqliteStoreError::InvalidFormat)?,
+            viewed,
+        })
     }
 }
