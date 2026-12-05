@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::TimeZone;
+use chrono::{TimeDelta, TimeZone, Utc};
 use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{future, AsyncReadExt, FutureExt, Stream, StreamExt};
+use libsignal_service::pre_keys::PreKeysStore;
 use libsignal_service::prelude::SessionStoreExt;
 use libsignal_service::protocol::{ProtocolAddress, SessionStore};
 use libsignal_service::provisioning::ProvisioningSecrets;
@@ -32,16 +34,17 @@ use libsignal_service::{
         data_message::Delete,
         group_change,
         manifest_record::{self, identifier},
-        storage_record,
+        receipt_message, storage_record,
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
-        AttachmentPointer, DataMessage, EditMessage, GroupChangeResponse, GroupContextV2,
-        GroupResponse, NullMessage, StorageRecord, SyncMessage, Verified,
+        AttachmentPointer, CallMessage, ContactRecord, DataMessage, EditMessage,
+        GroupChangeResponse, GroupContextV2, GroupResponse, NullMessage, ReceiptMessage,
+        StorageRecord, StoryMessage, SyncMessage, Verified,
     },
     protocol::{
-        Aci, DeviceId, IdentityKeyStore, ProtocolStore, SenderCertificate, SenderKeyStore,
-        ServiceId, ServiceIdKind, Username,
+        Aci, DeviceId, IdentityKey, IdentityKeyStore, ProtocolStore, SenderCertificate,
+        SenderKeyStore, ServiceId, ServiceIdKind, Username,
     },
     provisioning::ProvisioningError,
     push_service::{HttpAuthOverride, PushService, ServiceError, ServiceIds, DEFAULT_DEVICE_ID},
@@ -76,12 +79,17 @@ use url::Url;
 
 use crate::model::contacts::Contact;
 use crate::model::previews;
+use crate::model::settings::Settings;
+use crate::model::stories::Story;
 use crate::serde::serde_profile_key;
 use crate::store::{
     ContentExt, ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread,
     TransientStoreError,
 };
 use crate::{model::groups::Group, AvatarBytes, Error, Manager};
+
+// Signal-Android refetches profiles that are older than a day.
+const PROFILE_MAX_AGE: TimeDelta = TimeDelta::days(1);
 
 pub use crate::model::messages::Received;
 
@@ -504,6 +512,8 @@ pub struct Registered {
     contact_updates: ContactUpdateCoordinator,
     pub(crate) link_preview_client: OnceLock<reqwest::Client>,
     link_previews_enabled: bool,
+    delivery_receipts_enabled: bool,
+    pub(crate) settings: Arc<RwLock<Settings>>,
 
     pub(crate) data: Arc<RegistrationData>,
 }
@@ -525,6 +535,8 @@ impl Registered {
             contact_updates: Default::default(),
             link_preview_client: Default::default(),
             link_previews_enabled: true,
+            delivery_receipts_enabled: true,
+            settings: Default::default(),
             data: Arc::new(data),
         }
     }
@@ -623,6 +635,10 @@ impl<S: Store> Manager<S, Registered> {
                 .replace(sender_certificate);
         }
 
+        if let Some(settings) = store.load_settings().await? {
+            *registered.settings.write().expect("settings lock poisoned") = settings;
+        }
+
         Ok(Self {
             store,
             state: registered,
@@ -633,6 +649,12 @@ impl<S: Store> Manager<S, Registered> {
     /// default. Disabling it leaves [Self::link_preview] as the explicit way to build one.
     pub fn set_link_previews_enabled(&mut self, enabled: bool) {
         self.state.link_previews_enabled = enabled;
+    }
+
+    /// Whether receiving a message sends its delivery receipt. Enabled by default. Disable
+    /// it for a client that sends receipts itself, once it has handled the message.
+    pub fn set_delivery_receipts_enabled(&mut self, enabled: bool) {
+        self.state.delivery_receipts_enabled = enabled;
     }
 
     /// Returns a handle to the [Store] implementation.
@@ -677,7 +699,12 @@ impl<S: Store> Manager<S, Registered> {
         {
             Some(ws) => Ok(ws.clone()),
             None => {
-                let headers = &[("X-Signal-Receive-Stories", "false")];
+                let receive_stories = if self.settings().stories {
+                    "true"
+                } else {
+                    "false"
+                };
+                let headers = &[("X-Signal-Receive-Stories", receive_stories)];
                 let ws = self
                     .identified_push_service()
                     .ws(
@@ -796,6 +823,51 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
+    async fn unidentified_access(
+        &self,
+        recipient: &ServiceId,
+        certificate: &SenderCertificate,
+    ) -> Result<Option<UnidentifiedAccess>, Error<S::Error>> {
+        Ok(self
+            .store
+            .profile_key(recipient)
+            .await?
+            .map(|profile_key| UnidentifiedAccess {
+                key: profile_key.derive_access_key().to_vec(),
+                certificate: certificate.clone(),
+            }))
+    }
+
+    async fn send_receipt(
+        &self,
+        message_sender: &mut MessageSender<S::AciStore>,
+        recipient: ServiceId,
+        receipt_type: receipt_message::Type,
+        message_timestamps: Vec<u64>,
+    ) -> Result<(), Error<S::Error>> {
+        let certificate = self.sender_certificate().await?;
+        let unidentified_access = self.unidentified_access(&recipient, &certificate).await?;
+        let receipt = ReceiptMessage {
+            r#type: Some(receipt_type.into()),
+            timestamp: message_timestamps,
+        };
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Time went backwards")
+            .as_millis() as u64;
+        message_sender
+            .send_message(
+                &recipient,
+                unidentified_access.as_ref(),
+                receipt,
+                timestamp,
+                false,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn account_entropy_pool(&self) -> Result<Option<AccountEntropyPool>, Error<S::Error>> {
         let from_store = self.store().fetch_account_entropy_pool().await?;
 
@@ -841,7 +913,7 @@ impl<S: Store> Manager<S, Registered> {
             .await
     }
 
-    /// Fetches the profile of the provided user by UUID and profile key.
+    /// Returns the profile of the provided user, fetching it again once the stored copy is stale.
     pub async fn retrieve_profile_by_uuid(
         &mut self,
         aci: impl Into<Aci>,
@@ -849,19 +921,41 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<Profile, Error<S::Error>> {
         let aci = aci.into();
 
-        // Check if profile is cached.
-        // TODO: Create a migration in the store removing all profiles.
-        // TODO: Is there some way to know if this is outdated?
-        if let Some(profile) = self
+        let stored = self
             .store
             .profile(aci.into(), profile_key)
             .await
             .ok()
-            .flatten()
-        {
-            return Ok(profile);
+            .flatten();
+        let fetched_at = self
+            .store
+            .profile_fetched_at(aci.into(), profile_key)
+            .await
+            .ok()
+            .flatten();
+        if let (Some(profile), Some(fetched_at)) = (&stored, fetched_at) {
+            if Utc::now() - fetched_at < PROFILE_MAX_AGE {
+                return Ok(profile.clone());
+            }
         }
 
+        match self.fetch_profile(aci, profile_key).await {
+            Ok(profile) => Ok(profile),
+            Err(error) => match stored {
+                Some(profile) => {
+                    warn!(%error, "failed to refresh profile, using the stored one");
+                    Ok(profile)
+                }
+                None => Err(error),
+            },
+        }
+    }
+
+    async fn fetch_profile(
+        &mut self,
+        aci: Aci,
+        profile_key: ProfileKey,
+    ) -> Result<Profile, Error<S::Error>> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(false).await?,
@@ -872,7 +966,7 @@ impl<S: Store> Manager<S, Registered> {
 
         let _ = self
             .store
-            .save_profile(aci.into(), profile_key, profile.clone())
+            .save_profile(aci.into(), profile_key, profile.clone(), Utc::now())
             .await;
         Ok(profile)
     }
@@ -906,7 +1000,7 @@ impl<S: Store> Manager<S, Registered> {
         let profile = account_manager.retrieve_profile(aci).await?;
         let _ = self
             .store
-            .save_profile(aci.into(), self.state.data.profile_key, profile)
+            .save_profile(aci.into(), self.state.data.profile_key, profile, Utc::now())
             .await;
 
         Ok(())
@@ -921,16 +1015,21 @@ impl<S: Store> Manager<S, Registered> {
             .try_into()
             .expect("Master key bytes to be of size 32.");
 
-        // Check if group avatar is cached.
-        // TODO: Is there some way to know if this is outdated?
-        if let Some(avatar) = self
-            .store
-            .group_avatar(master_key_bytes)
-            .await
-            .ok()
-            .flatten()
-        {
-            return Ok(Some(avatar));
+        // The avatar path changes with the avatar, so a copy cached from another path is outdated.
+        let stored_group = self.store.group(master_key_bytes).await.ok().flatten();
+        if let Some(group) = stored_group.filter(|group| group.revision >= context.revision()) {
+            if group.avatar.is_empty() {
+                return Ok(None);
+            }
+            if let Some(avatar) = self
+                .store
+                .group_avatar(master_key_bytes, &group.avatar)
+                .await
+                .ok()
+                .flatten()
+            {
+                return Ok(Some(avatar));
+            }
         }
 
         let mut gm = Box::pin(self.groups_manager()).await?;
@@ -957,7 +1056,10 @@ impl<S: Store> Manager<S, Registered> {
             )
             .await?;
         if let Some(avatar) = &avatar {
-            let _ = self.store.save_group_avatar(master_key_bytes, avatar).await;
+            let _ = self
+                .store
+                .save_group_avatar(master_key_bytes, &group.avatar, avatar)
+                .await;
         }
         Ok(avatar)
     }
@@ -967,11 +1069,15 @@ impl<S: Store> Manager<S, Registered> {
         uuid: Uuid,
         profile_key: ProfileKey,
     ) -> Result<Option<AvatarBytes>, Error<S::Error>> {
-        // Check if profile avatar is cached.
-        // TODO: Is there some way to know if this is outdated?
+        let profile = self.retrieve_profile_by_uuid(uuid, profile_key).await?;
+
+        let Some(path) = profile.avatar.as_ref() else {
+            return Ok(None);
+        };
+
         if let Some(avatar) = self
             .store
-            .profile_avatar(uuid, profile_key)
+            .profile_avatar(uuid, profile_key, path)
             .await
             .ok()
             .flatten()
@@ -979,20 +1085,9 @@ impl<S: Store> Manager<S, Registered> {
             return Ok(Some(avatar));
         }
 
-        let profile =
-            if let Some(profile) = self.store.profile(uuid, profile_key).await.ok().flatten() {
-                profile
-            } else {
-                self.retrieve_profile_by_uuid(uuid, profile_key).await?
-            };
-
-        let Some(avatar) = profile.avatar.as_ref() else {
-            return Ok(None);
-        };
-
         let mut websocket = self.unidentified_websocket().await?;
 
-        let mut avatar_stream = websocket.retrieve_profile_avatar(avatar).await?;
+        let mut avatar_stream = websocket.retrieve_profile_avatar(path).await?;
         // 10MB is what Signal Android allocates
         let mut contents = Vec::with_capacity(10 * 1024 * 1024);
         let len = avatar_stream.read_to_end(&mut contents).await?;
@@ -1003,7 +1098,7 @@ impl<S: Store> Manager<S, Registered> {
         let avatar = cipher.decrypt_avatar(&contents)?;
         let _ = self
             .store
-            .save_profile_avatar(uuid, profile_key, &avatar)
+            .save_profile_avatar(uuid, profile_key, path, &avatar)
             .await;
         Ok(Some(avatar))
     }
@@ -1309,7 +1404,7 @@ impl<S: Store> Manager<S, Registered> {
                     .send_message_to_group(master_key, message, timestamp)
                     .await
                 {
-                    Ok(()) => true,
+                    Ok(_) => true,
                     Err(error) => {
                         warn!(%error, "Signal group leave succeeded but remaining members could not be notified");
                         false
@@ -1336,13 +1431,16 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
-    /// See [`sync_groups_from_storage_service`].
-    pub(super) async fn sync_groups_from_storage_service(&self) -> Result<(), Error<S::Error>> {
+    /// Syncs the account settings, contacts and groups from the storage service.
+    ///
+    /// Also runs after linking, and whenever another device reports a storage service change.
+    pub async fn sync_from_storage_service(&self) -> Result<(), Error<S::Error>> {
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        sync_groups_from_storage_service(
-            &self.store,
+        sync_from_storage_service(
+            &mut self.store.clone(),
             self.identified_push_service(),
             &mut groups_manager,
+            &self.state.settings,
         )
         .await
     }
@@ -1355,36 +1453,12 @@ impl<S: Store> Manager<S, Registered> {
     /// Returns a [futures::Stream] of messages to consume. Messages will also be stored by the implementation of the [Store].
     pub async fn receive_messages(
         &mut self,
-    ) -> Result<impl Stream<Item = Received> + use<S>, Error<S::Error>> {
-        struct StreamState<Receiver, Store, AciStore, PniStore> {
-            store: Store,
-            contact_updates: ContactUpdateCoordinator,
-            profile_workers: ContactProfileWorkerQueue,
-            queue_empty_pending: bool,
-            initial_queue_drained: bool,
-            identified_websocket: SignalWebSocket<websocket::Identified>,
-            unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
-            encrypted_messages: Receiver,
-            message_receiver: MessageReceiver,
-            service_cipher_aci: ServiceCipher<AciStore>,
-            service_cipher_pni: ServiceCipher<PniStore>,
-            groups_manager: GroupsManager<InMemoryCredentialsCache>,
-            identified_push_service: PushService,
-            service_ids: ServiceIds,
-            message_sender: MessageSender<AciStore>,
-            account_entropy_pool: Option<AccountEntropyPool>,
-            registration_type: RegistrationType,
-            account_manager: AccountManager,
-            pre_keys_dirty: bool,
-            last_pre_key_refresh: Option<std::time::Instant>,
-        }
-
-        let identified_push_service = self.identified_push_service();
+    ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
         let identified_websocket = self.identified_websocket(true).await?;
 
         let mut account_manager = AccountManager::new(
-            identified_push_service.clone(),
+            self.identified_push_service(),
             identified_websocket.clone(),
             None,
         );
@@ -1409,34 +1483,7 @@ impl<S: Store> Manager<S, Registered> {
             future::pending::<()>().await
         };
 
-        let encrypted_messages = MessagePipe::from_socket(identified_websocket.clone());
-
-        let init = StreamState {
-            store: self.store.clone(),
-            contact_updates: self.state.contact_updates.clone(),
-            profile_workers: ContactProfileWorkerQueue::default(),
-            queue_empty_pending: false,
-            initial_queue_drained: false,
-            identified_websocket: identified_websocket.clone(),
-            unidentified_websocket: self.unidentified_websocket().await?,
-            encrypted_messages: Box::pin(encrypted_messages.stream()),
-            message_receiver: MessageReceiver::new(identified_push_service.clone()),
-            service_cipher_aci: self.new_service_cipher_aci(),
-            service_cipher_pni: self.new_service_cipher_pni(),
-            groups_manager: Box::pin(self.groups_manager()).await?,
-            identified_push_service: identified_push_service.clone(),
-            service_ids: self.state.data.service_ids.clone(),
-            message_sender: self.new_message_sender().await?,
-            account_entropy_pool: self.account_entropy_pool().await?,
-            registration_type: self.registration_type(),
-            account_manager: AccountManager::new(
-                identified_push_service.clone(),
-                identified_websocket.clone(),
-                None,
-            ),
-            pre_keys_dirty: true,
-            last_pre_key_refresh: None,
-        };
+        let init = StreamState::new(self.clone(), identified_websocket).await?;
 
         debug!("starting to consume incoming message stream");
 
@@ -1447,14 +1494,7 @@ impl<S: Store> Manager<S, Registered> {
                         state.queue_empty_pending = false;
                         state.initial_queue_drained = true;
                         if state.pre_keys_dirty {
-                            if let Err(error) =
-                                register_pre_keys(&state.store, &mut state.account_manager).await
-                            {
-                                warn!(%error, "failed to refresh pre-keys on QueueEmpty");
-                            } else {
-                                state.pre_keys_dirty = false;
-                                state.last_pre_key_refresh = Some(std::time::Instant::now());
-                            }
+                            state.refresh_pre_keys().await;
                         }
                         return Some((Received::QueueEmpty, state));
                     }
@@ -1467,16 +1507,14 @@ impl<S: Store> Manager<S, Registered> {
                             completed = state.profile_workers.workers.next() => {
                                 if let Some(sender_uuid) = completed {
                                     state.profile_workers.complete(sender_uuid);
-                                    if state.contact_updates
+                                    if state
+                                        .manager
+                                        .state
+                                        .contact_updates
                                         .has_pending_profile_update(sender_uuid)
                                         .await
                                     {
-                                        state.profile_workers.start(
-                                            state.store.clone(),
-                                            state.identified_websocket.clone(),
-                                            state.contact_updates.clone(),
-                                            sender_uuid,
-                                        );
+                                        state.start_profile_worker(sender_uuid).await;
                                     }
                                 }
                                 continue;
@@ -1503,20 +1541,20 @@ impl<S: Store> Manager<S, Registered> {
                                     }
                                     Some(ServiceId::Aci(_)) => {
                                         open_envelope_retrying(
-                                            &mut state.service_cipher_aci,
+                                            &mut state.manager.new_service_cipher_aci(),
                                             envelope,
                                         )
                                         .await
                                     }
                                     Some(ServiceId::Pni(pni)) => {
-                                        if pni == state.service_ids.pni()
+                                        if pni == state.manager.state.data.service_ids.pni()
                                             && envelope.parse_source_service_id().is_none()
                                         {
                                             warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
                                             continue;
                                         }
                                         open_envelope_retrying(
-                                            &mut state.service_cipher_pni,
+                                            &mut state.manager.new_service_cipher_pni(),
                                             envelope,
                                         )
                                         .await
@@ -1534,19 +1572,22 @@ impl<S: Store> Manager<S, Registered> {
                                     .last_pre_key_refresh
                                     .map_or(true, |t| t.elapsed() >= PRE_KEY_REFRESH_MIN_INTERVAL)
                             {
-                                if let Err(error) =
-                                    register_pre_keys(&state.store, &mut state.account_manager)
-                                        .await
-                                {
-                                    warn!(%error, "failed to refresh pre-keys after pre-key message");
-                                } else {
-                                    state.pre_keys_dirty = false;
-                                    state.last_pre_key_refresh = Some(std::time::Instant::now());
-                                }
+                                state.refresh_pre_keys().await;
                             }
 
                             match envelope {
-                                Ok(Some(content)) => {
+                                Ok(Some(mut content)) => {
+                                    match is_blocked(&state.manager.store, &content).await {
+                                        Ok(true) => {
+                                            debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
+                                            continue;
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            warn!(%error, "failed to check blocked state")
+                                        }
+                                    }
+
                                     if let ContentBody::DecryptionErrorMessage(e) = &content.body {
                                         error!(
                                             error = ?e,
@@ -1568,6 +1609,7 @@ impl<S: Store> Manager<S, Registered> {
                                         match request.r#type() {
                                             RequestType::Contacts => {
                                                 let contacts = state
+                                                    .manager
                                                     .store
                                                     .contacts()
                                                     .await
@@ -1579,7 +1621,8 @@ impl<S: Store> Manager<S, Registered> {
 
                                                 let mut message_sender =
                                                     state.message_sender.clone();
-                                                let aci = state.service_ids.aci();
+                                                let aci =
+                                                    state.manager.state.data.service_ids.aci();
                                                 tokio::task::spawn_local(async move {
                                                     let result = message_sender
                                                     .send_contact_details(
@@ -1590,10 +1633,8 @@ impl<S: Store> Manager<S, Registered> {
                                                             aci: Some(c.uuid.to_string()),
                                                             aci_binary: Some(c.uuid.into_bytes().into()),
                                                             name: Some(c.name),
-                                                            avatar: c.avatar.map(|a| libsignal_service::proto::contact_details::Avatar {
-                                                                content_type: Some(a.content_type),
-                                                                length: a.reader.len().try_into().ok(),
-                                                            }),
+                                                            // send_contact_details doesn't write avatar data yet.
+                                                            avatar: None,
                                                             expire_timer: Some(c.expire_timer),
                                                             expire_timer_version: Some(c.expire_timer_version),
                                                             inbox_position: None,
@@ -1611,10 +1652,17 @@ impl<S: Store> Manager<S, Registered> {
                                             RequestType::Keys => {
                                                 let mut message_sender =
                                                     state.message_sender.clone();
-                                                let account_entropy_pool = state
-                                                    .account_entropy_pool
-                                                    .as_ref()
-                                                    .map(|aep| aep.to_string());
+                                                let account_entropy_pool = match state
+                                                    .manager
+                                                    .account_entropy_pool()
+                                                    .await
+                                                {
+                                                    Ok(aep) => aep.map(|aep| aep.to_string()),
+                                                    Err(error) => {
+                                                        warn!(%error, "failed to load account entropy pool");
+                                                        None
+                                                    }
+                                                };
                                                 tokio::task::spawn_local(async move {
                                                     let result = message_sender.send_sync_message(SyncMessage {
                                                         content: Some(SyncContent::Keys(libsignal_service::content::sync_message::Keys {
@@ -1630,19 +1678,31 @@ impl<S: Store> Manager<S, Registered> {
                                                 });
                                             }
                                             RequestType::Blocked => {
-                                                warn!("storing blocked user is not implemented yet! we will not report blocked users to the device requesting the sync.");
+                                                let blocked = match state
+                                                    .manager
+                                                    .store
+                                                    .blocked()
+                                                    .await
+                                                {
+                                                    Ok(blocked) => blocked,
+                                                    Err(error) => {
+                                                        warn!(%error, "failed to load blocked contacts and groups");
+                                                        Vec::new()
+                                                    }
+                                                };
                                                 let mut message_sender =
                                                     state.message_sender.clone();
                                                 tokio::task::spawn_local(async move {
-                                                    let result = message_sender.send_sync_message(SyncMessage {
-                                                    content: Some(SyncContent::Blocked(libsignal_service::content::sync_message::Blocked {
-                                                        numbers: vec![],
-                                                        acis: vec![],
-                                                        acis_binary: vec![],
-                                                        group_ids: vec![],
-                                                    })),
-                                                    ..SyncMessage::with_padding(&mut rand::rng())
-                                                }).await;
+                                                    let result = message_sender
+                                                        .send_sync_message(SyncMessage {
+                                                            content: Some(SyncContent::Blocked(
+                                                                blocked_sync_message(&blocked),
+                                                            )),
+                                                            ..SyncMessage::with_padding(
+                                                                &mut rand::rng(),
+                                                            )
+                                                        })
+                                                        .await;
 
                                                     if let Err(error) = result {
                                                         warn!(%error, "Error sending blocked contacts to other devices");
@@ -1661,17 +1721,18 @@ impl<S: Store> Manager<S, Registered> {
                                         ..
                                     }) = &content.body
                                     {
-                                        match state
-                                            .message_receiver
-                                            .retrieve_contacts(contacts)
-                                            .await
+                                        match MessageReceiver::new(
+                                            state.manager.identified_push_service(),
+                                        )
+                                        .retrieve_contacts(contacts)
+                                        .await
                                         {
                                             Ok(contacts) => {
                                                 info!("saving contacts");
                                                 for contact in contacts.filter_map(Result::ok) {
                                                     if let Err(error) = save_synchronized_contact(
-                                                        &mut state.store,
-                                                        &state.contact_updates,
+                                                        &mut state.manager.store,
+                                                        &state.manager.state.contact_updates,
                                                         contact,
                                                     )
                                                     .await
@@ -1698,9 +1759,38 @@ impl<S: Store> Manager<S, Registered> {
                                         for operation in sticker_pack_operation {
                                             match operation.r#type() {
                                                 sticker_pack_operation::Type::Install => {
-                                                    let store = state.store.clone();
-                                                    let unidentified_websocket =
-                                                        state.unidentified_websocket.clone();
+                                                    // the primary resends every installed pack on
+                                                    // a configuration request
+                                                    match state
+                                                        .manager
+                                                        .store
+                                                        .has_sticker_pack(operation.pack_id())
+                                                        .await
+                                                    {
+                                                        Ok(true) => {
+                                                            debug!(
+                                                                "sticker pack already installed"
+                                                            );
+                                                            continue;
+                                                        }
+                                                        Ok(false) => {}
+                                                        Err(error) => warn!(
+                                                            %error,
+                                                            "failed to look up sticker pack, downloading it"
+                                                        ),
+                                                    }
+                                                    let store = state.manager.store.clone();
+                                                    let unidentified_websocket = match state
+                                                        .manager
+                                                        .unidentified_websocket()
+                                                        .await
+                                                    {
+                                                        Ok(ws) => ws,
+                                                        Err(error) => {
+                                                            warn!(%error, "failed to open unidentified websocket, skipping sticker pack");
+                                                            continue;
+                                                        }
+                                                    };
                                                     let operation = operation.clone();
 
                                                     // download stickers in the background
@@ -1727,6 +1817,7 @@ impl<S: Store> Manager<S, Registered> {
                                                     });
                                                 }
                                                 sticker_pack_operation::Type::Remove => match state
+                                                    .manager
                                                     .store
                                                     .remove_sticker_pack(operation.pack_id())
                                                     .await
@@ -1752,7 +1843,9 @@ impl<S: Store> Manager<S, Registered> {
                                     }) = &content.body
                                     {
                                         debug!("received key sync message");
-                                        if state.registration_type == RegistrationType::Primary {
+                                        if state.manager.registration_type()
+                                            == RegistrationType::Primary
+                                        {
                                             warn!("received a key sync message as a primary device; ignoring")
                                         } else {
                                             match keys
@@ -1762,19 +1855,43 @@ impl<S: Store> Manager<S, Registered> {
                                             {
                                                 Some(Ok(aep)) => {
                                                     if let Err(error) = state
+                                                        .manager
                                                         .store
                                                         .store_account_entropy_pool(Some(&aep))
                                                         .await
                                                     {
                                                         error!(%error, "failed to store account entropy pool");
                                                     }
-                                                    state.account_entropy_pool = Some(aep);
                                                 }
                                                 Some(Err(error)) => {
                                                     warn!(%error, "cannot convert account entropy pool from string")
                                                 }
                                                 None => {}
                                             }
+                                        }
+                                    }
+
+                                    if let ContentBody::SynchronizeMessage(SyncMessage {
+                                        content: Some(SyncContent::Configuration(configuration)),
+                                        ..
+                                    }) = &content.body
+                                    {
+                                        debug!(
+                                            ?configuration,
+                                            "received configuration sync message"
+                                        );
+                                        if state.manager.registration_type()
+                                            == RegistrationType::Primary
+                                        {
+                                            warn!("received a configuration sync message as a primary device; ignoring")
+                                        } else if let Err(error) = super::settings::update_settings(
+                                            &mut state.manager.store,
+                                            &state.manager.state.settings,
+                                            |s| s.apply(configuration),
+                                        )
+                                        .await
+                                        {
+                                            error!(%error, "failed to store settings");
                                         }
                                     }
 
@@ -1787,14 +1904,26 @@ impl<S: Store> Manager<S, Registered> {
                                         if fetch_latest.r#type()
                                             == sync_message::fetch_latest::Type::StorageManifest
                                         {
-                                            if let Err(error) = sync_groups_from_storage_service(
-                                                &state.store,
-                                                state.identified_push_service.clone(),
+                                            let stories = state.manager.settings().stories;
+                                            if let Err(error) = sync_from_storage_service(
+                                                &mut state.manager.store,
+                                                state.manager.state.identified_push_service(),
                                                 &mut state.groups_manager,
+                                                &state.manager.state.settings,
                                             )
                                             .await
                                             {
-                                                warn!(%error, "failed to sync groups from the storage service");
+                                                warn!(%error, "failed to sync from the storage service");
+                                            }
+
+                                            // The stories header is only read on connect; the server kicks the old socket.
+                                            if stories != state.manager.settings().stories {
+                                                debug!("stories setting changed, reconnecting identified websocket");
+                                                if let Err(error) =
+                                                    state.reconnect_identified_websocket().await
+                                                {
+                                                    error!(%error, "failed to reconnect identified websocket");
+                                                }
                                             }
                                         }
                                     }
@@ -1825,13 +1954,22 @@ impl<S: Store> Manager<S, Registered> {
                                                 ..
                                             })),
                                         ..
+                                    })
+                                    | ContentBody::StoryMessage(StoryMessage {
+                                        group:
+                                            Some(GroupContextV2 {
+                                                master_key: Some(master_key_bytes),
+                                                revision: Some(revision),
+                                                ..
+                                            }),
+                                        ..
                                     }) = &content.body
                                     {
                                         // there's two things to implement: the group metadata (fetched from HTTP API)
                                         // and the group changes, which are part of the protobuf messages
                                         // this means we kinda need our own internal representation of groups inside of presage?
                                         if let Ok(Some(group)) = upsert_group(
-                                            &state.store,
+                                            &state.manager.store,
                                             &mut state.groups_manager,
                                             master_key_bytes,
                                             revision,
@@ -1842,16 +1980,53 @@ impl<S: Store> Manager<S, Registered> {
                                         }
                                     }
 
-                                    if let Err(error) = save_message(
-                                        &mut state.store,
-                                        &mut state.identified_websocket,
-                                        &state.contact_updates,
-                                        Some(&mut state.profile_workers),
-                                        content.clone(),
-                                        None,
-                                    )
-                                    .await
+                                    if let Some(data_message) = data_message_mut(&mut content.body)
                                     {
+                                        if let Some(pointer) = data_message
+                                            .attachments
+                                            .iter()
+                                            .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
+                                        {
+                                            match state.manager.get_attachment(pointer).await {
+                                                Ok(bytes) => {
+                                                    debug!("downloaded long-text attachment");
+                                                    data_message.body = Some(
+                                                        String::from_utf8_lossy(&bytes)
+                                                            .into_owned(),
+                                                    );
+                                                }
+                                                Err(error) => {
+                                                    warn!(%error, "failed to download long-text attachment, keeping truncated body")
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(timestamp) = delivery_receipt_timestamp(&content)
+                                        .filter(|_| state.manager.state.delivery_receipts_enabled)
+                                    {
+                                        state.queue_delivery_receipt(
+                                            content.metadata.sender,
+                                            timestamp,
+                                        );
+                                    }
+
+                                    let saved =
+                                        match state.manager.identified_websocket(false).await {
+                                            Ok(mut websocket) => {
+                                                save_message(
+                                                    &mut state.manager.store,
+                                                    &mut websocket,
+                                                    &state.manager.state.contact_updates,
+                                                    Some(&mut state.profile_workers),
+                                                    content.clone(),
+                                                    None,
+                                                )
+                                                .await
+                                            }
+                                            Err(error) => Err(error),
+                                        };
+                                    if let Err(error) = saved {
                                         error!(%error, "error saving message to store");
                                     }
 
@@ -1872,7 +2047,11 @@ impl<S: Store> Manager<S, Registered> {
                         }
                         Some(Ok(Incoming::QueueEmpty)) => {
                             debug!("got empty queue");
-                            if !state.queue_empty_pending && state.account_entropy_pool.is_none() {
+                            state.queue_empty = true;
+                            state.flush_delivery_receipts();
+                            if !state.queue_empty_pending
+                                && matches!(state.manager.account_entropy_pool().await, Ok(None))
+                            {
                                 debug!("device does not have the needed keys; requesting from primary device");
 
                                 let mut message_sender = state.message_sender.clone();
@@ -1902,15 +2081,7 @@ impl<S: Store> Manager<S, Registered> {
 
                             state.initial_queue_drained = true;
                             if state.pre_keys_dirty {
-                                if let Err(error) =
-                                    register_pre_keys(&state.store, &mut state.account_manager)
-                                        .await
-                                {
-                                    warn!(%error, "failed to refresh pre-keys on QueueEmpty");
-                                } else {
-                                    state.pre_keys_dirty = false;
-                                    state.last_pre_key_refresh = Some(std::time::Instant::now());
-                                }
+                                state.refresh_pre_keys().await;
                             }
 
                             return Some((Received::QueueEmpty, state));
@@ -1978,13 +2149,14 @@ impl<S: Store> Manager<S, Registered> {
     ///
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
     /// [None] such that the chat will keep the current expire timer. If the expire timer is set,
-    /// it will be used as is, and the expire timer version will be incremented.
+    /// it will be used as is, and the expire timer version will be incremented. It will also
+    /// potentially attach link previews. The actually sent message is returned.
     pub async fn send_message(
         &mut self,
         recipient: impl Into<ServiceId>,
         message: impl Into<ContentBody>,
         timestamp: u64,
-    ) -> Result<(), Error<S::Error>> {
+    ) -> Result<Content, Error<S::Error>> {
         let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
@@ -2001,13 +2173,8 @@ impl<S: Store> Manager<S, Registered> {
 
         let sender_certificate = self.sender_certificate().await?;
         let unidentified_access = self
-            .store
-            .profile_key(&recipient)
-            .await?
-            .map(|profile_key| UnidentifiedAccess {
-                key: profile_key.derive_access_key().to_vec(),
-                certificate: sender_certificate.clone(),
-            });
+            .unidentified_access(&recipient, &sender_certificate)
+            .await?;
 
         // we need to put our profile key in DataMessage
         if let ContentBody::DataMessage(message) = &mut content_body {
@@ -2017,6 +2184,9 @@ impl<S: Store> Manager<S, Registered> {
             message.required_protocol_version = Some(0);
         }
 
+        let full_body = self
+            .attach_long_text(&mut sender, &mut content_body)
+            .await?;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
         sender
@@ -2031,6 +2201,10 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
 
         // save the message
+        if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
+            data_message.body = Some(body);
+        }
+
         let content = Content {
             metadata: Metadata {
                 sender: self.state.data.service_ids.aci().into(),
@@ -2054,12 +2228,12 @@ impl<S: Store> Manager<S, Registered> {
             &mut identified_websocket,
             &self.state.contact_updates,
             None,
-            content,
+            content.clone(),
             Some(thread),
         )
         .await?;
 
-        Ok(())
+        Ok(content)
     }
 
     /// Fetches a preview (title, description, image) for the first link in `body`, and
@@ -2113,6 +2287,9 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Sets a preview of the first link of a data message that has no preview yet.
     async fn fetch_link_previews(&self, content_body: &mut ContentBody) {
+        if !self.settings().link_previews {
+            return;
+        }
         let ContentBody::DataMessage(message) = content_body else {
             return;
         };
@@ -2157,13 +2334,14 @@ impl<S: Store> Manager<S, Registered> {
     /// Sends one message in a group (v2). The `master_key_bytes` is required to have 32 elements.
     ///
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
-    /// [None] such that the chat will keep the current expire timer.
+    /// [None] such that the chat will keep the current expire timer, as well as potentially attach
+    /// link previews. The actually sent message is returned.
     pub async fn send_message_to_group(
         &mut self,
         master_key_bytes: &[u8],
         message: impl Into<ContentBody>,
         timestamp: u64,
-    ) -> Result<(), Error<S::Error>> {
+    ) -> Result<Content, Error<S::Error>> {
         let mut content_body = message.into();
         let master_key_bytes = master_key_bytes
             .try_into()
@@ -2175,6 +2353,9 @@ impl<S: Store> Manager<S, Registered> {
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
         let mut sender = self.new_message_sender().await?;
+        let full_body = self
+            .attach_long_text(&mut sender, &mut content_body)
+            .await?;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
         let Some(group) =
@@ -2183,6 +2364,14 @@ impl<S: Store> Manager<S, Registered> {
             return Err(Error::UnknownGroup);
         };
 
+        if let ContentBody::DataMessage(message) = &mut content_body {
+            message.group_v2 = Some(GroupContextV2 {
+                master_key: Some(master_key_bytes.to_vec()),
+                revision: Some(group.revision),
+                group_change: None,
+            });
+        }
+
         let sender_certificate = self.sender_certificate().await?;
         let mut recipients = Vec::new();
         for member in group
@@ -2190,14 +2379,9 @@ impl<S: Store> Manager<S, Registered> {
             .into_iter()
             .filter(|m| m.aci != self.state.data.service_ids.aci())
         {
-            let unidentified_access =
-                self.store
-                    .profile_key(&member.aci.into())
-                    .await?
-                    .map(|profile_key| UnidentifiedAccess {
-                        key: profile_key.derive_access_key().to_vec(),
-                        certificate: sender_certificate.clone(),
-                    });
+            let unidentified_access = self
+                .unidentified_access(&member.aci.into(), &sender_certificate)
+                .await?;
             let include_pni_signature = false;
             recipients.push((
                 member.aci.into(),
@@ -2226,6 +2410,10 @@ impl<S: Store> Manager<S, Registered> {
             })
             .transpose()?;
 
+        if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
+            data_message.body = Some(body);
+        }
+
         let content = Content {
             metadata: Metadata {
                 sender: self.state.data.service_ids.aci().into(),
@@ -2249,12 +2437,67 @@ impl<S: Store> Manager<S, Registered> {
             &mut identified_websocket,
             &self.state.contact_updates,
             None,
-            content,
+            content.clone(),
             Some(thread),
         )
         .await?;
 
-        Ok(())
+        Ok(content)
+    }
+
+    async fn attach_long_text(
+        &self,
+        sender: &mut MessageSender<S::AciStore>,
+        content_body: &mut ContentBody,
+    ) -> Result<Option<String>, Error<S::Error>> {
+        let data_message = match content_body {
+            ContentBody::DataMessage(m) => m,
+            ContentBody::EditMessage(EditMessage {
+                data_message: Some(m),
+                ..
+            }) => {
+                // NB: An edit carries only its own long-text attachment
+                strip_long_text_attachments(m);
+                m
+            }
+            _ => return Ok(None),
+        };
+
+        let Some(body) = data_message.body.clone() else {
+            return Ok(None);
+        };
+
+        if body.len() <= MAX_INLINE_BODY_SIZE_BYTES {
+            return Ok(None);
+        }
+
+        let split = body.floor_char_boundary(MAX_INLINE_BODY_SIZE_BYTES);
+        data_message.body = Some(body[..split].to_owned());
+
+        let attachment = sender
+            .upload_attachment(
+                AttachmentSpec {
+                    content_type: LONG_TEXT_CONTENT_TYPE.to_owned(),
+                    length: body.len(),
+                    file_name: None,
+                    preview: None,
+                    voice_note: None,
+                    borderless: None,
+                    width: None,
+                    height: None,
+                    caption: None,
+                    blur_hash: None,
+                },
+                body.as_bytes().to_vec(),
+                &mut rng(),
+            )
+            .await?;
+
+        strip_long_text_attachments(data_message);
+        data_message.attachments.insert(0, attachment);
+        debug!("uploaded long body as long-text attachment");
+
+        Ok(Some(body))
     }
 
     async fn restore_thread_timer(&mut self, thread: &Thread, content_body: &mut ContentBody) {
@@ -2401,6 +2644,31 @@ impl<S: Store> Manager<S, Registered> {
         }))
     }
 
+    /// Downloads and decrypts one sticker of a pack, without installing the pack.
+    ///
+    /// A sticker message's attachment expires on the attachment CDN; the pack's copy doesn't.
+    pub async fn download_sticker(
+        &self,
+        pack_id: &[u8],
+        pack_key: &[u8],
+        sticker_id: u32,
+    ) -> Result<Vec<u8>, Error<S::Error>> {
+        let mut unidentified_websocket = self.unidentified_websocket().await?;
+        download_sticker::<S>(&mut unidentified_websocket, pack_id, pack_key, sticker_id).await
+    }
+
+    /// Downloads and decrypts a sticker pack's manifest, without installing the pack.
+    ///
+    /// The stickers come without their bytes; fetch them with [`Self::download_sticker`].
+    pub async fn sticker_pack_manifest(
+        &self,
+        pack_id: &[u8],
+        pack_key: &[u8],
+    ) -> Result<StickerPackManifest, Error<S::Error>> {
+        let mut unidentified_websocket = self.unidentified_websocket().await?;
+        download_sticker_pack_manifest::<S>(&mut unidentified_websocket, pack_id, pack_key).await
+    }
+
     /// Installs a sticker pack and notifies other registered devices
     pub async fn install_sticker_pack(
         &mut self,
@@ -2505,6 +2773,66 @@ impl<S: Store> Manager<S, Registered> {
         self.send_message(*recipient, message, timestamp).await?;
 
         Ok(())
+    }
+
+    /// Stories that haven't expired, oldest first.
+    pub async fn stories(&mut self) -> Result<Vec<Story>, Error<S::Error>> {
+        self.store
+            .delete_stories_before(now_millis() - STORY_LIFESPAN_MILLIS)
+            .await?;
+        Ok(self.store.stories().await?)
+    }
+
+    /// The story from `sender` sent at `timestamp`, unless it has expired.
+    pub async fn story(
+        &mut self,
+        sender: &Aci,
+        timestamp: u64,
+    ) -> Result<Option<Story>, Error<S::Error>> {
+        self.store
+            .delete_stories_before(now_millis() - STORY_LIFESPAN_MILLIS)
+            .await?;
+        Ok(self.store.story(sender, timestamp).await?)
+    }
+
+    /// Marks a story as viewed on all our devices, and tells its author if
+    /// [story view receipts](Settings::story_view_receipts) are enabled.
+    ///
+    /// Returns whether the story was stored, unexpired and not viewed before.
+    pub async fn mark_story_viewed(
+        &mut self,
+        sender: Aci,
+        timestamp: u64,
+    ) -> Result<bool, Error<S::Error>> {
+        if self
+            .story(&sender, timestamp)
+            .await?
+            .is_none_or(|story| story.viewed)
+        {
+            return Ok(false);
+        }
+        let mut message_sender = self.new_message_sender().await?;
+        message_sender
+            .send_sync_message(SyncMessage {
+                viewed: vec![sync_message::Viewed {
+                    sender_aci: Some(sender.service_id_string()),
+                    sender_aci_binary: Some(sender.service_id_binary()),
+                    timestamp: Some(timestamp),
+                }],
+                ..SyncMessage::with_padding(&mut rand::rng())
+            })
+            .await?;
+        if self.settings().story_view_receipts() {
+            self.send_receipt(
+                &mut message_sender,
+                sender.into(),
+                receipt_message::Type::Viewed,
+                vec![timestamp],
+            )
+            .await?;
+        }
+        self.store.mark_story_viewed(&sender, timestamp).await?;
+        Ok(true)
     }
 
     /// Records a finished call in the thread with the peer of `event` and tells our other
@@ -2683,6 +3011,7 @@ impl<S: Store> Manager<S, Registered> {
                         .expect("Primary device to always have an account entropy pool"),
                     ephemeral_backup_key: None,
                     media_root_backup_key: None,
+                    read_receipts: None,
                 },
             )
             .await?;
@@ -2807,36 +3136,45 @@ where
     Ok(Some(ciphertext))
 }
 
-/// Set the timestamp in any DataMessage so it matches its envelope's
-fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64) {
-    match content_body {
-        ContentBody::DataMessage(message) => {
-            message.timestamp = Some(timestamp);
-        }
-        ContentBody::EditMessage(EditMessage {
-            data_message: Some(data_message),
-            ..
-        }) => {
-            data_message.timestamp = Some(timestamp);
-        }
+// Signal-Android and Signal-iOS drop messages whose body exceeds this.
+const MAX_INLINE_BODY_SIZE_BYTES: usize = 2048;
+
+pub const LONG_TEXT_CONTENT_TYPE: &str = "text/x-signal-plain";
+
+fn data_message_mut(body: &mut ContentBody) -> Option<&mut DataMessage> {
+    match body {
+        ContentBody::DataMessage(m) => Some(m),
+        ContentBody::EditMessage(EditMessage { data_message, .. }) => data_message.as_mut(),
         ContentBody::SynchronizeMessage(SyncMessage {
-            content:
-                Some(SyncContent::Sent(sync_message::Sent {
-                    message: Some(data_message),
-                    ..
-                })),
+            content: Some(SyncContent::Sent(sent)),
             ..
-        }) => {
-            data_message.timestamp = Some(timestamp);
-        }
-        _ => (),
+        }) => match (&mut sent.message, &mut sent.edit_message) {
+            (Some(m), _) => Some(m),
+            (None, Some(edit)) => edit.data_message.as_mut(),
+            (None, None) => None,
+        },
+        _ => None,
     }
 }
 
-async fn sync_groups_from_storage_service<S: Store>(
-    store: &S,
+fn strip_long_text_attachments(data_message: &mut DataMessage) {
+    data_message
+        .attachments
+        .retain(|a| a.content_type() != LONG_TEXT_CONTENT_TYPE);
+}
+
+/// Set the timestamp in any DataMessage so it matches its envelope's
+fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64) {
+    if let Some(data_message) = data_message_mut(content_body) {
+        data_message.timestamp = Some(timestamp);
+    }
+}
+
+async fn sync_from_storage_service<S: Store>(
+    store: &mut S,
     push_service: PushService,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    settings: &RwLock<Settings>,
 ) -> Result<(), Error<S::Error>> {
     const READ_CHUNK: usize = 100;
 
@@ -2848,39 +3186,121 @@ async fn sync_groups_from_storage_service<S: Store>(
     let storage = StorageService::new(push_service, storage_key).await?;
 
     let manifest = storage.manifest().await?;
-    let group_ids: Vec<Vec<u8>> = manifest
+
+    use manifest_record::identifier::Type;
+    let ids: Vec<Vec<u8>> = manifest
         .identifiers
         .iter()
-        .filter(|id| id.r#type() == manifest_record::identifier::Type::Groupv2)
+        .filter(|id| matches!(id.r#type(), Type::Account | Type::Contact | Type::Groupv2))
         .map(|id| id.raw.clone())
         .collect();
-    debug!(
-        count = group_ids.len(),
-        "groups listed in the storage service"
-    );
+    debug!(count = ids.len(), "records listed in the storage service");
 
-    for chunk in group_ids.chunks(READ_CHUNK) {
+    let (mut contacts, mut groups) = (0, 0);
+    for chunk in ids.chunks(READ_CHUNK) {
         let records = match storage
             .read_items(chunk.to_vec(), Some(&manifest.record_ikm))
             .await
         {
             Ok(records) => records,
             Err(error) => {
-                warn!(%error, "failed to read group records from the storage service");
+                warn!(%error, "failed to read records from the storage service");
                 continue;
             }
         };
         for record in records {
-            let Some(storage_record::Record::GroupV2(record)) = record.record else {
-                continue;
-            };
-            if let Err(error) = save_unknown_group(store, groups_manager, &record.master_key).await
-            {
-                warn!(%error, "failed to fetch group listed in the storage service");
+            match record.record {
+                Some(storage_record::Record::Account(record)) => {
+                    if let Err(error) = super::settings::update_settings(store, settings, |s| {
+                        s.apply_account_record(&record);
+                        debug!(settings = ?s, "applying settings from the storage service account record");
+                    })
+                    .await
+                    {
+                        error!(%error, "failed to store settings");
+                    }
+                }
+                Some(storage_record::Record::Contact(record)) => {
+                    match save_contact_record(store, &record).await {
+                        Ok(true) => contacts += 1,
+                        Ok(false) => {}
+                        Err(error) => warn!(%error, "failed to save contact from the storage service"),
+                    }
+                }
+                Some(storage_record::Record::GroupV2(record)) => {
+                    if let Ok(master_key) = GroupMasterKeyBytes::try_from(record.master_key.as_slice()) {
+                        if let Err(error) = store
+                            .set_blocked(&Thread::Group(master_key), record.blocked)
+                            .await
+                        {
+                            warn!(%error, "failed to store blocked state of group");
+                        }
+                        if let Err(error) = store
+                            .set_stories_hidden(&Thread::Group(master_key), record.hide_story)
+                            .await
+                        {
+                            warn!(%error, "failed to store hidden stories state of group");
+                        }
+                    }
+                    match save_unknown_group(store, groups_manager, &record.master_key).await {
+                        Ok(_) => groups += 1,
+                        Err(error) => {
+                            warn!(%error, "failed to fetch group listed in the storage service")
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
+    debug!(contacts, groups, "synced from the storage service");
     Ok(())
+}
+
+/// Returns whether the record was saved, i.e. it has an ACI.
+async fn save_contact_record<S: Store>(
+    store: &mut S,
+    record: &ContactRecord,
+) -> Result<bool, Error<S::Error>> {
+    let Some(aci) = crate::model::contacts::contact_record_aci(record) else {
+        return Ok(false);
+    };
+    let existing = store.contact_by_id(&Aci::from(aci).into()).await?;
+    let Some(contact) = Contact::from_contact_record(record, existing) else {
+        return Ok(false);
+    };
+    store.save_contact(&contact).await?;
+    store
+        .set_blocked(&Thread::Contact(Aci::from(aci).into()), record.blocked)
+        .await?;
+    store
+        .set_stories_hidden(&Thread::Contact(Aci::from(aci).into()), record.hide_story)
+        .await?;
+    if let Ok(bytes) = <[u8; 32]>::try_from(record.profile_key.as_slice()) {
+        store
+            .upsert_profile_key(&contact.uuid, ProfileKey::create(bytes))
+            .await?;
+    }
+    if !record.identity_key.is_empty() {
+        match IdentityKey::decode(&record.identity_key) {
+            Ok(identity_key) => {
+                let address =
+                    ProtocolAddress::new(Aci::from(aci).service_id_string(), *DEFAULT_DEVICE_ID);
+                let mut protocol_store = store.aci_protocol_store();
+                let known = protocol_store.get_identity(&address).await?;
+                if known.as_ref() != Some(&identity_key) {
+                    if known.is_some() {
+                        warn!(%aci, "identity key changed by the storage service");
+                    }
+                    protocol_store
+                        .save_identity(&address, &identity_key)
+                        .await?;
+                }
+            }
+            Err(error) => warn!(%error, %aci, "invalid identity key in contact record"),
+        }
+    }
+    Ok(true)
 }
 
 /// Incoming messages keep known groups current, so only unknown ones are fetched.
@@ -2959,6 +3379,38 @@ async fn download_sticker_pack<C: ContentsStore>(
     debug!("downloading sticker pack");
     let pack_key = operation.pack_key();
     let pack_id = operation.pack_id();
+
+    let mut sticker_pack_manifest =
+        download_sticker_pack_manifest::<C>(&mut unidentified_websocket, pack_id, pack_key).await?;
+
+    // a pack is stored whole or not at all, so that an installed pack is never downloaded again
+    for sticker in &mut sticker_pack_manifest.stickers {
+        let decrypted_sticker_bytes =
+            download_sticker::<C>(&mut unidentified_websocket, pack_id, pack_key, sticker.id)
+                .await
+                .inspect_err(|error| error!(sticker.id, %error, "failed to download sticker"))?;
+        debug!(id = sticker.id, "downloaded sticker");
+        sticker.bytes = Some(decrypted_sticker_bytes);
+    }
+
+    let sticker_pack = StickerPack {
+        id: pack_id.to_vec(),
+        key: pack_key.to_vec(),
+        manifest: sticker_pack_manifest,
+    };
+
+    // save everything in store
+    store.add_sticker_pack(&sticker_pack).await?;
+
+    Ok(sticker_pack)
+}
+
+/// Downloads and decrypts a sticker pack manifest
+async fn download_sticker_pack_manifest<C: ContentsStore>(
+    unidentified_websocket: &mut SignalWebSocket<websocket::Unidentified>,
+    pack_id: &[u8],
+    pack_key: &[u8],
+) -> Result<StickerPackManifest, Error<C::ContentsStoreError>> {
     let key = derive_key(pack_key)?;
 
     let mut ciphertext = Vec::new();
@@ -2973,33 +3425,11 @@ async fn download_sticker_pack<C: ContentsStore>(
 
     decrypt_in_place(key, &mut ciphertext)?;
 
-    let mut sticker_pack_manifest: StickerPackManifest =
+    Ok(
         libsignal_service::proto::Pack::decode(ciphertext.as_slice())
             .map_err(ProvisioningError::from)?
-            .into();
-
-    for sticker in &mut sticker_pack_manifest.stickers {
-        match download_sticker::<C>(&mut unidentified_websocket, pack_id, pack_key, sticker.id)
-            .await
-        {
-            Ok(decrypted_sticker_bytes) => {
-                debug!(id = sticker.id, "downloaded sticker");
-                sticker.bytes = Some(decrypted_sticker_bytes);
-            }
-            Err(error) => error!(sticker.id, %error,"failed to download sticker"),
-        }
-    }
-
-    let sticker_pack = StickerPack {
-        id: pack_id.to_vec(),
-        key: pack_key.to_vec(),
-        manifest: sticker_pack_manifest,
-    };
-
-    // save everything in store
-    store.add_sticker_pack(&sticker_pack).await?;
-
-    Ok(sticker_pack)
+            .into(),
+    )
 }
 
 /// Downloads and decrypts a single sticker
@@ -3025,6 +3455,192 @@ async fn download_sticker<C: ContentsStore>(
     Ok(ciphertext)
 }
 
+struct StreamState<S: Store> {
+    manager: Manager<S, Registered>,
+    encrypted_messages: Pin<Box<dyn Stream<Item = Result<Incoming, ServiceError>> + Send>>,
+    groups_manager: GroupsManager<InMemoryCredentialsCache>,
+    message_sender: MessageSender<S::AciStore>,
+    /// Delivery receipts batched while the queued messages are drained.
+    ///
+    /// NB: not persisted; receipts still pending when the stream is dropped are lost.
+    pending_delivery_receipts: HashMap<ServiceId, Vec<u64>>,
+    pending_delivery_receipts_count: usize,
+    queue_empty: bool,
+    profile_workers: ContactProfileWorkerQueue,
+    /// `QueueEmpty` is held back until the profile workers started by the backlog finish.
+    queue_empty_pending: bool,
+    initial_queue_drained: bool,
+    pre_keys_dirty: bool,
+    last_pre_key_refresh: Option<std::time::Instant>,
+}
+
+// Same batch size as Signal-Android's `IncomingMessageObserver`.
+const DELIVERY_RECEIPT_BATCH_SIZE: usize = 30;
+
+impl<S: Store> StreamState<S> {
+    async fn new(
+        manager: Manager<S, Registered>,
+        identified_websocket: SignalWebSocket<websocket::Identified>,
+    ) -> Result<Self, Error<S::Error>> {
+        Ok(Self {
+            encrypted_messages: Box::pin(MessagePipe::from_socket(identified_websocket).stream()),
+            groups_manager: Box::pin(manager.groups_manager()).await?,
+            message_sender: manager.new_message_sender().await?,
+            pending_delivery_receipts: HashMap::new(),
+            pending_delivery_receipts_count: 0,
+            queue_empty: false,
+            profile_workers: ContactProfileWorkerQueue::default(),
+            queue_empty_pending: false,
+            initial_queue_drained: false,
+            pre_keys_dirty: true,
+            last_pre_key_refresh: None,
+            manager,
+        })
+    }
+
+    /// Uploads pre-keys where the server runs low, clearing `pre_keys_dirty` on success.
+    async fn refresh_pre_keys(&mut self) {
+        let refreshed = async {
+            let websocket = self.manager.identified_websocket(false).await?;
+            let mut account_manager =
+                AccountManager::new(self.manager.identified_push_service(), websocket, None);
+            register_pre_keys(&self.manager.store, &mut account_manager).await
+        }
+        .await;
+        match refreshed {
+            Ok(()) => {
+                self.pre_keys_dirty = false;
+                self.last_pre_key_refresh = Some(std::time::Instant::now());
+            }
+            Err(error) => warn!(%error, "failed to refresh pre-keys"),
+        }
+    }
+
+    /// Starts a profile worker for `sender_uuid` on the current identified websocket.
+    async fn start_profile_worker(&mut self, sender_uuid: Uuid) {
+        match self.manager.identified_websocket(false).await {
+            Ok(websocket) => self.profile_workers.start(
+                self.manager.store.clone(),
+                websocket,
+                self.manager.state.contact_updates.clone(),
+                sender_uuid,
+            ),
+            Err(error) => warn!(%error, %sender_uuid, "failed to start contact profile worker"),
+        }
+    }
+
+    fn queue_delivery_receipt(&mut self, sender: ServiceId, timestamp: u64) {
+        self.pending_delivery_receipts
+            .entry(sender)
+            .or_default()
+            .push(timestamp);
+        self.pending_delivery_receipts_count += 1;
+        if self.queue_empty || self.pending_delivery_receipts_count >= DELIVERY_RECEIPT_BATCH_SIZE {
+            self.flush_delivery_receipts();
+        }
+    }
+
+    fn flush_delivery_receipts(&mut self) {
+        self.pending_delivery_receipts_count = 0;
+        for (recipient, timestamps) in self.pending_delivery_receipts.drain() {
+            let manager = self.manager.clone();
+            let mut message_sender = self.message_sender.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(error) = manager
+                    .send_receipt(
+                        &mut message_sender,
+                        recipient,
+                        receipt_message::Type::Delivery,
+                        timestamps,
+                    )
+                    .await
+                {
+                    warn!(%error, "failed to send delivery receipt");
+                }
+            });
+        }
+    }
+
+    async fn reconnect_identified_websocket(&mut self) -> Result<(), Error<S::Error>> {
+        let ws = self.manager.identified_websocket(true).await?;
+        self.message_sender = self.manager.new_message_sender().await?;
+        self.encrypted_messages = Box::pin(MessagePipe::from_socket(ws).stream());
+        // The new socket drains its own queue first.
+        self.queue_empty = false;
+        debug!("reconnected identified websocket");
+        Ok(())
+    }
+}
+
+fn delivery_receipt_timestamp(content: &Content) -> Option<u64> {
+    // Signal-Android only acknowledges sealed sender messages.
+    if !content.metadata.needs_receipt {
+        return None;
+    }
+    match &content.body {
+        ContentBody::DataMessage(DataMessage { timestamp, .. })
+        | ContentBody::EditMessage(EditMessage {
+            data_message: Some(DataMessage { timestamp, .. }),
+            ..
+        }) => *timestamp,
+        _ => None,
+    }
+}
+
+// Same rules as Signal-Android's `MessageContentProcessor.shouldIgnore`.
+async fn is_blocked<S: Store>(store: &S, content: &Content) -> Result<bool, S::Error> {
+    if matches!(
+        content.body,
+        ContentBody::SynchronizeMessage(_) | ContentBody::ReceiptMessage(_)
+    ) {
+        return Ok(false);
+    }
+    if store
+        .is_blocked(&Thread::Contact(content.metadata.sender))
+        .await?
+    {
+        return Ok(true);
+    }
+    let group = match &content.body {
+        ContentBody::DataMessage(message)
+        | ContentBody::EditMessage(EditMessage {
+            data_message: Some(message),
+            ..
+        }) => message.group_v2.as_ref(),
+        ContentBody::StoryMessage(story) => story.group.as_ref(),
+        _ => None,
+    };
+    match group
+        .and_then(|group| group.master_key.as_deref())
+        .and_then(|key| GroupMasterKeyBytes::try_from(key).ok())
+    {
+        Some(master_key) => store.is_blocked(&Thread::Group(master_key)).await,
+        None => Ok(false),
+    }
+}
+
+fn blocked_sync_message(blocked: &[Thread]) -> sync_message::Blocked {
+    let mut message = sync_message::Blocked::default();
+    for thread in blocked {
+        match thread {
+            Thread::Contact(service_id) => {
+                message.acis.push(service_id.service_id_string());
+                message
+                    .acis_binary
+                    .push(service_id.raw_uuid().into_bytes().to_vec());
+            }
+            Thread::Group(master_key) => {
+                let params =
+                    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key));
+                message
+                    .group_ids
+                    .push(params.get_group_identifier().to_vec());
+            }
+        }
+    }
+    message
+}
+
 /// Save a message into the store.
 /// Note that `override_thread` can be used to specify the thread the message will be stored in.
 /// This is required when storing outgoing messages, as in this case the appropriate storage place cannot be derived from the message itself.
@@ -3038,6 +3654,7 @@ async fn save_message<S: Store>(
 ) -> Result<(), Error<S::Error>> {
     // derive the thread from the message type
     let should_update_contact_profile = override_thread.is_none() && profile_workers.is_some();
+    let received = override_thread.is_none();
     let thread = override_thread.unwrap_or(Thread::try_from(&message)?);
     let profile_update_timestamp = message.timestamp();
     let mut contact_profile_update = None;
@@ -3108,8 +3725,15 @@ async fn save_message<S: Store>(
                         }),
                     ..
                 } => {
-                    // replace an existing message by an empty NullMessage
-                    if let Some(mut existing_msg) = store.message(&thread, *ts).await? {
+                    let deleted_story = match message.metadata.sender {
+                        ServiceId::Aci(sender) => store.delete_story(&sender, *ts).await?,
+                        ServiceId::Pni(_) => false,
+                    };
+                    if deleted_story {
+                        debug!(ts, "story deleted");
+                        None
+                    } else if let Some(mut existing_msg) = store.message(&thread, *ts).await? {
+                        // replace an existing message by an empty NullMessage
                         existing_msg.metadata.sender = Aci::from(Uuid::nil()).into();
                         existing_msg.body = NullMessage::default().into();
                         store.save_message(&thread, existing_msg).await?;
@@ -3119,6 +3743,14 @@ async fn save_message<S: Store>(
                         warn!(%thread, ts, "could not find message to delete in thread");
                         None
                     }
+                }
+                DataMessage {
+                    story_context: Some(_),
+                    group_v2: Some(_),
+                    ..
+                } => {
+                    debug!(%thread, "skipping group story reply");
+                    None
                 }
                 _ => Some(message),
             }
@@ -3183,14 +3815,29 @@ async fn save_message<S: Store>(
                 })),
             ..
         }) => Some(message),
-        // Call signaling is transient; calls are recorded by `CallEvent`s instead.
+        // Received offers and hangups start and end a call; the rest of the signaling is transient.
+        // Our own calls are recorded by `CallEvent`s.
+        ContentBody::CallMessage(CallMessage { offer: Some(_), .. })
+        | ContentBody::CallMessage(CallMessage {
+            hangup: Some(_), ..
+        }) if received => Some(message),
         ContentBody::CallMessage(_) => None,
         ContentBody::SynchronizeMessage(SyncMessage {
             content: Some(SyncContent::CallEvent(_)),
             ..
         }) => Some(message),
+        ContentBody::SynchronizeMessage(SyncMessage { ref viewed, .. }) if !viewed.is_empty() => {
+            for viewed in viewed {
+                if let (Some(sender), Some(timestamp)) =
+                    (viewed.parse_sender_aci(), viewed.timestamp)
+                {
+                    store.mark_story_viewed(&sender, timestamp).await?;
+                }
+            }
+            None
+        }
         ContentBody::SynchronizeMessage(msg) => {
-            debug!(
+            trace!(
                 ?msg,
                 "skipping saving sync message without interesting fields"
             );
@@ -3201,8 +3848,8 @@ async fn save_message<S: Store>(
             debug!(?msg, "skipping saving typing message");
             None
         }
-        ContentBody::StoryMessage(msg) => {
-            debug!(?msg, "skipping story message");
+        ContentBody::StoryMessage(story) => {
+            save_story(store, &message.metadata, story).await?;
             None
         }
         ContentBody::EditMessage(msg) => {
@@ -3245,6 +3892,71 @@ fn profile_display_name(profile: &Profile) -> String {
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default()
+}
+
+const STORY_LIFESPAN_MILLIS: u64 = 24 * 60 * 60 * 1000;
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_millis() as u64
+}
+
+async fn save_story<S: Store>(
+    store: &mut S,
+    metadata: &Metadata,
+    message: StoryMessage,
+) -> Result<(), Error<S::Error>> {
+    let ServiceId::Aci(sender) = metadata.sender else {
+        return Ok(());
+    };
+    // The receive-stories header only takes effect on reconnect, so queued stories still arrive.
+    if !store.load_settings().await?.unwrap_or_default().stories {
+        debug!("skipping story, stories are disabled");
+        return Ok(());
+    }
+    let expired_before = now_millis() - STORY_LIFESPAN_MILLIS;
+    store.delete_stories_before(expired_before).await?;
+
+    let story = Story {
+        sender,
+        timestamp: metadata.client_timestamp.timestamp_millis() as u64,
+        message,
+        viewed: false,
+    };
+    if story.timestamp < expired_before {
+        debug!(sender = %sender.service_id_string(), story.timestamp, "skipping expired story");
+        return Ok(());
+    }
+    // Same rules as Signal-Android's `StoryMessageProcessor`, with known contacts standing in for profile sharing.
+    let thread = match story.group_master_key() {
+        Some(master_key) => {
+            let is_member = !store.is_group_left(master_key).await?
+                && store
+                    .group(master_key)
+                    .await?
+                    .is_some_and(|group| group.members.iter().any(|m| m.aci == sender));
+            if !is_member {
+                debug!(sender = %sender.service_id_string(), "skipping group story from non-member");
+                return Ok(());
+            }
+            Thread::Group(master_key)
+        }
+        None => {
+            if store.contact_by_id(&sender.into()).await?.is_none() {
+                debug!(sender = %sender.service_id_string(), "skipping story from unknown contact");
+                return Ok(());
+            }
+            Thread::Contact(sender.into())
+        }
+    };
+    if store.are_stories_hidden(&thread).await? {
+        debug!(%thread, "skipping hidden story");
+        return Ok(());
+    }
+    store.save_story(&story).await?;
+    Ok(())
 }
 
 fn merge_synchronized_contact(
@@ -3523,7 +4235,7 @@ async fn process_contact_profile_update<S: Store>(
     };
     let update = &queued.update;
     store
-        .save_profile(sender_uuid, update.profile_key, profile.clone())
+        .save_profile(sender_uuid, update.profile_key, profile.clone(), Utc::now())
         .await?;
 
     let latest_contact = store.contact_by_id(&update.sender).await?;
@@ -3645,13 +4357,45 @@ async fn register_pre_keys<S: Store>(
 ) -> Result<(), Error<S::Error>> {
     trace!("registering pre keys");
 
-    account_manager
-        .update_pre_key_bundle(&mut store.aci_protocol_store(), ServiceIdKind::Aci, true)
-        .await?;
+    register_pre_keys_kind(
+        account_manager,
+        &mut store.aci_protocol_store(),
+        ServiceIdKind::Aci,
+    )
+    .await
+    .map_err(Error::ServiceError)?;
+    register_pre_keys_kind(
+        account_manager,
+        &mut store.pni_protocol_store(),
+        ServiceIdKind::Pni,
+    )
+    .await
+    .map_err(Error::ServiceError)?;
 
-    account_manager
-        .update_pre_key_bundle(&mut store.pni_protocol_store(), ServiceIdKind::Pni, true)
-        .await?;
+    trace!("registered pre keys");
+    Ok(())
+}
+
+async fn register_pre_keys_kind<S: PreKeysStore>(
+    account_manager: &mut AccountManager,
+    store: &mut S,
+    kind: ServiceIdKind,
+) -> Result<(), libsignal_service::push_service::ServiceError> {
+    // Nothing to ask when the schedule rotates them anyway.
+    // let due = store.signed_pre_keys_due_for_rotation().await?;
+
+    // TODO: The following code does not seem to work.
+    // After rotation, the check pre keys still fails.
+    // if !due && !account_manager.check_pre_keys(store, kind).await? {
+    //     tracing::warn!(?kind, "active pre-keys do not match the server, rotating");
+    //     account_manager.rotate_signed_pre_keys(store, kind).await?;
+
+    //     if !account_manager.check_pre_keys(store, kind).await? {
+    //         tracing::error!(?kind, "active pre-keys do not match the server even after rotation, which should not happen");
+    //     }
+    // }
+
+    account_manager.update_pre_key_bundle(store, kind).await?;
 
     trace!("registered pre keys");
     Ok(())

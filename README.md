@@ -6,6 +6,17 @@
 
 A Rust library that helps building clients for the [Signal Messenger](https://signal.org/en/), using [libsignal-service-rs](https://github.com/whisperfish/libsignal-service-rs). It is designed to provide everything you need to get started.
 
+## Fork notes
+
+This fork (adrighem/presage) backs [signal-purple](https://github.com/adrighem/signal-purple). It tracks upstream by merging `whisperfish/presage` `main`; the last sync is 2026-12-05, up to `529da9b1`. It depends on the matching fork of libsignal-service-rs. Where it differs from upstream:
+
+- **Store.** One SQLite connection, so protocol read-modify-write transactions cannot race. Pre-key uses are tied to the session write: a failed session write keeps the pre-keys for the redelivered message.
+- **Receiving.** An envelope that hits a transient store error is retried, then left unacknowledged for redelivery instead of skipped. Pre-keys are refreshed after `QueueEmpty` rather than at stream start. Contact profiles are fetched by spawned workers, and `QueueEmpty` waits for them.
+- **Contacts.** The primary device's contact sync (`request_contacts`, `Received::Contacts`) is kept next to upstream's storage service sync.
+- **Groups.** Storage service group reconciliation and `leave_group`.
+- **Client state.** Message projection tracking, an encrypted outbox and gated identity changes in the SQLite store.
+- **Switches.** `set_link_previews_enabled` and `set_delivery_receipts_enabled` let a client that does these itself turn them off.
+
 Features:
 
 - [x] Local storage with [sqlx](https://crates.io/sqlx) and `sqlite` (see #287) with optional encryption with `sqlcipher` (fixed in #335)
@@ -13,10 +24,12 @@ Features:
   - [x] SMS
   - [x] Voice call
 - [x] Link as secondary device from Android / iOS app (like Signal Desktop)
-- [x] Contacts (synchronized from primary device) and profiles
-- [x] Groups
-- [x] Messages (incoming and outgoing)
+- [x] Contacts and groups (synchronized from the storage service) and profiles
+- [x] Settings and blocked contacts (synchronized from the storage service)
+- [x] Messages (incoming and outgoing), with edits, deletes and receipts
 - [x] Fetch, decrypt and store attachments
+- [x] Stickers
+- [x] Stories
 
 ## Instructions
 

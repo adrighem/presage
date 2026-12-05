@@ -1,26 +1,26 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT bytes FROM group_avatars WHERE group_master_key = ?",
+  "query": "SELECT value FROM kv WHERE key = 'settings'",
   "describe": {
     "columns": [
       {
-        "name": "bytes",
+        "name": "value",
         "ordinal": 0,
         "type_info": "Blob",
         "origin": {
           "Table": {
-            "table": "group_avatars",
-            "name": "bytes"
+            "table": "kv",
+            "name": "value"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false
     ]
   },
-  "hash": "92e6d334e1c9dc7c84054be8deeb14f7ca94450d414940f65308510450c6b416"
+  "hash": "442c3a3a687c093a7dd5e41ac9305fce38de454bbae34a0a056fd098b3bb7e8a"
 }

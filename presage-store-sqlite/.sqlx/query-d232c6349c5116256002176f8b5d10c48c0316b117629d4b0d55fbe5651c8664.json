@@ -1,26 +1,26 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT bytes FROM profile_avatars WHERE uuid = ?",
+  "query": "SELECT uuid AS \"uuid: Uuid\" FROM blocked_contacts",
   "describe": {
     "columns": [
       {
-        "name": "bytes",
+        "name": "uuid: Uuid",
         "ordinal": 0,
         "type_info": "Blob",
         "origin": {
           "Table": {
-            "table": "profile_avatars",
-            "name": "bytes"
+            "table": "blocked_contacts",
+            "name": "uuid"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false
     ]
   },
-  "hash": "beff2826440b05111d590d2bccbd71c8de2e35e5008d73fbcde86a55652dd1c6"
+  "hash": "d232c6349c5116256002176f8b5d10c48c0316b117629d4b0d55fbe5651c8664"
 }
